@@ -1,6 +1,8 @@
 # Surety Receipts
 
-Record what an agent changed in a repository as a signed receipt chain, then verify it offline without trusting the machine that wrote it.
+![Surety](assets/logo.png)
+
+Record what an agent changed in a repository as a hybrid signed receipt chain, then verify it offline without trusting the machine that wrote it.
 
 ## What it is
 

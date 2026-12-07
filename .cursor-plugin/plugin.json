@@ -10,6 +10,7 @@
   "homepage": "https://www.empirelabs.com.au",
   "repository": "https://github.com/narko4u/surety-receipts",
   "license": "MIT",
+  "logo": "assets/logo.png",
   "keywords": [
     "agent-governance",
     "evidence",
