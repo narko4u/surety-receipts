@@ -1,0 +1,21 @@
+---
+description: Record agent changes in a signed, offline verifiable receipt chain
+globs: ["**/*"]
+alwaysApply: false
+---
+
+# Surety receipts
+
+When you change files in this repository, record the change:
+
+```
+surety-receipt record --action file.edit --file <path>
+```
+
+Rules:
+
+- Record the change, then verify the chain with `surety-receipt verify --json`.
+- Never rewrite, reorder or delete receipts. The chain is append only.
+- Never read or copy the signing key. It lives in the user's home directory.
+- Never claim work is verified unless `verify` exits zero.
+- A receipt proves integrity and authorship. It does not prove the change was correct.

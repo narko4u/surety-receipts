@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""surety-receipt: append-only signed receipts for agent actions.
+
+Design rules:
+
+1. The chain is append only. Nothing rewrites an earlier receipt.
+2. The signing key lives outside the repository and is never read from it.
+3. Verification is offline. No network call, no telemetry, no server.
+4. A receipt proves integrity and authorship of the record, not the correctness
+   of the change it describes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import stat
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = "0.1.0"
+GENESIS = "0" * 64
+ACTIONS = (
+    "file.create",
+    "file.edit",
+    "file.delete",
+    "command.run",
+    "dependency.change",
+    "config.change",
+)
+KEY_DIR = Path(os.environ.get("SURETY_HOME", Path.home() / ".surety")) / "keys"
+
+
+class ReceiptError(RuntimeError):
+    """A named failure the caller can act on."""
+
+
+def _crypto():
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+    except ImportError as exc:  # pragma: no cover - environment guard
+        raise ReceiptError(
+            "the cryptography package is required: python3 -m pip install cryptography"
+        ) from exc
+    return serialization, ed25519
+
+
+def canonical(payload: dict) -> bytes:
+    """Deterministic bytes for signing and hashing."""
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def repo_paths(start: Path) -> tuple[Path, Path]:
+    root = start.resolve()
+    return root, root / ".surety"
+
+
+def load_key() -> object:
+    serialization, _ = _crypto()
+    path = KEY_DIR / "ed25519.pem"
+    if not path.is_file():
+        raise ReceiptError("no signing key; run `surety-receipt init` first")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        raise ReceiptError(f"{path} is readable by others; chmod 600 it first")
+    return serialization.load_pem_private_key(path.read_bytes(), password=None)
+
+
+def write_key() -> str:
+    serialization, ed25519 = _crypto()
+    KEY_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(KEY_DIR.parent, 0o700)
+    os.chmod(KEY_DIR, 0o700)
+    private_path = KEY_DIR / "ed25519.pem"
+    if private_path.exists():
+        raise ReceiptError("a signing key already exists")
+    private_key = ed25519.Ed25519PrivateKey.generate()
+    private_bytes = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    descriptor = os.open(
+        private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+    )
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(private_bytes)
+    public_bytes = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    (KEY_DIR / "ed25519.pub.pem").write_bytes(public_bytes)
+    return sha256_hex(public_bytes)[:16]
+
+
+def read_lines(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8")
+    return [line for line in text.split("\n") if line.strip()]
+
+
+def line_hash(line: str) -> str:
+    return sha256_hex(line.encode("utf-8"))
+
+
+def head_of(lines: list[str]) -> str:
+    return line_hash(lines[-1]) if lines else GENESIS
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    root, state = repo_paths(Path.cwd())
+    state.mkdir(exist_ok=True)
+    config_path = state / "config.json"
+    if config_path.exists() and not args.force:
+        print(f"already initialised at {state}")
+        return 0
+    key_id = None
+    if not (KEY_DIR / "ed25519.pem").exists():
+        key_id = write_key()
+        print(f"created signing key in {KEY_DIR} (0600)")
+    else:
+        public = (KEY_DIR / "ed25519.pub.pem").read_bytes()
+        key_id = sha256_hex(public)[:16]
+    config = {
+        "version": 1,
+        "key_id": key_id,
+        "created_at": now(),
+        "chain": ".surety/receipts.jsonl",
+    }
+    config_path.write_text(
+        json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (state / "receipts.jsonl").touch(exist_ok=True)
+    print(f"initialised {state}")
+    print(f"key id {key_id}")
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    root, state = repo_paths(Path.cwd())
+    config_path = state / "config.json"
+    if not config_path.is_file():
+        raise ReceiptError("not initialised; run `surety-receipt init`")
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if args.action not in ACTIONS:
+        raise ReceiptError(
+            f"unknown action {args.action!r}; use one of {', '.join(ACTIONS)}"
+        )
+
+    digest = args.digest
+    if args.file:
+        target = (root / args.file).resolve()
+        if not target.is_file():
+            raise ReceiptError(f"{args.file} is not a file")
+        digest = sha256_hex(target.read_bytes())
+        subject = args.subject or str(target.relative_to(root))
+    else:
+        subject = args.subject
+    if not subject:
+        raise ReceiptError("a subject is required")
+    meta = _meta(args.meta)
+    if not digest:
+        # A command has no single output to hash. Bind the declaration itself so
+        # the receipt is still unique and the scope is stated in the receipt.
+        digest = sha256_hex(
+            canonical({"action": args.action, "subject": subject, "meta": meta})
+        )
+        meta["digest_scope"] = "declaration"
+
+    chain_path = state / "receipts.jsonl"
+    lines = read_lines(chain_path)
+    seq = len(lines) + 1
+    receipt = {
+        "v": 1,
+        "seq": seq,
+        "at": now(),
+        "actor": args.actor,
+        "action": args.action,
+        "subject": subject,
+        "digest": digest,
+        "prev": head_of(lines),
+        "meta": meta,
+    }
+    private_key = load_key()
+    signature = private_key.sign(canonical(receipt))
+    envelope = {
+        "receipt": receipt,
+        "signature": {
+            "key_id": config["key_id"],
+            "algorithm": "ed25519",
+            "sig": base64.b64encode(signature).decode("ascii"),
+        },
+    }
+    line = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    with chain_path.open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    print(f"seq {seq} recorded, head {line_hash(line)[:16]}")
+    return 0
+
+
+def _meta(pairs: list[str]) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    for pair in pairs or []:
+        if "=" not in pair:
+            raise ReceiptError(f"--meta expects key=value, got {pair!r}")
+        key, value = pair.split("=", 1)
+        meta[key.strip()] = value.strip()
+    return meta
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    root, state = repo_paths(Path.cwd())
+    config_path = state / "config.json"
+    if not config_path.is_file():
+        raise ReceiptError("not initialised; run `surety-receipt init`")
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    serialization, _ = _crypto()
+    public_path = Path(args.pubkey) if args.pubkey else KEY_DIR / "ed25519.pub.pem"
+    if not public_path.is_file():
+        raise ReceiptError(f"no public key at {public_path}")
+    public_key = serialization.load_pem_public_key(public_path.read_bytes())
+
+    lines = read_lines(state / "receipts.jsonl")
+    errors: list[dict] = []
+    previous = GENESIS
+    for index, line in enumerate(lines, start=1):
+        try:
+            envelope = json.loads(line)
+            receipt = envelope["receipt"]
+            signature_block = envelope["signature"]
+        except (ValueError, KeyError, TypeError):
+            errors.append({"seq": index, "error": "line is not a receipt envelope"})
+            break
+        if receipt.get("seq") != index:
+            errors.append({"seq": index, "error": "sequence number is out of order"})
+        if receipt.get("prev") != previous:
+            errors.append({"seq": index, "error": "previous hash does not match the chain"})
+        if signature_block.get("key_id") != config.get("key_id"):
+            errors.append({"seq": index, "error": "receipt key id does not match the config"})
+        try:
+            signature = base64.b64decode(signature_block["sig"], validate=True)
+            public_key.verify(signature, canonical(receipt))
+        except Exception:  # noqa: BLE001 - any failure is a failed verification
+            errors.append({"seq": index, "error": "signature does not verify"})
+        previous = line_hash(line)
+
+    result = {
+        "version": VERSION,
+        "receipts": len(lines),
+        "head": previous if lines else GENESIS,
+        "valid": not errors,
+        "errors": errors,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        state_text = "pass" if result["valid"] else "FAIL"
+        print(f"{state_text}: {result['receipts']} receipts, head {result['head'][:16]}")
+        for error in errors:
+            print(f"  seq {error['seq']}: {error['error']}")
+    return 0 if result["valid"] else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    _, state = repo_paths(Path.cwd())
+    lines = read_lines(state / "receipts.jsonl")
+    print(
+        json.dumps(
+            {"receipts": len(lines), "head": head_of(lines)},
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="surety-receipt", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    init = sub.add_parser("init", help="create the key and start the chain")
+    init.add_argument("--force", action="store_true", help="rewrite the config")
+    init.set_defaults(func=cmd_init)
+
+    record = sub.add_parser("record", help="append one signed receipt")
+    record.add_argument("--action", required=True, choices=ACTIONS)
+    record.add_argument("--subject", default="")
+    record.add_argument("--file", default="")
+    record.add_argument("--digest", default="")
+    record.add_argument("--actor", default="cursor-agent")
+    record.add_argument("--meta", action="append", default=[])
+    record.set_defaults(func=cmd_record)
+
+    verify = sub.add_parser("verify", help="verify the chain offline")
+    verify.add_argument("--json", action="store_true")
+    verify.add_argument("--pubkey", default="")
+    verify.set_defaults(func=cmd_verify)
+
+    status = sub.add_parser("status", help="print the chain head")
+    status.set_defaults(func=cmd_status)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.func(args))
+    except ReceiptError as exc:
+        print(f"surety-receipt: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,29 @@
+{
+  "name": "surety-receipts",
+  "displayName": "Surety Receipts",
+  "version": "0.1.0",
+  "description": "Record what an agent changed in a repository as a signed receipt chain, then verify it offline without trusting the machine that wrote it.",
+  "author": {
+    "name": "Empire Labs Pty Ltd",
+    "email": "contact@empirelabs.com.au"
+  },
+  "homepage": "https://www.empirelabs.com.au",
+  "repository": "https://github.com/narko4u/surety-receipts",
+  "license": "MIT",
+  "keywords": [
+    "agent-governance",
+    "evidence",
+    "receipts",
+    "audit",
+    "verification"
+  ],
+  "category": "developer-tools",
+  "tags": [
+    "security",
+    "audit",
+    "agents",
+    "provenance"
+  ],
+  "skills": "./skills/",
+  "rules": "./rules/"
+}
