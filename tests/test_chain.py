@@ -39,12 +39,16 @@ def setup(tmp_path: Path) -> tuple[Path, Path]:
     return repo, home
 
 
-def test_init_creates_key_with_0600(tmp_path: Path) -> None:
+def test_init_creates_hybrid_keys_with_0600(tmp_path: Path) -> None:
     repo, home = setup(tmp_path)
-    key = home / "keys" / "ed25519.pem"
-    assert key.is_file()
-    assert (key.stat().st_mode & 0o777) == 0o600
-    assert (repo / ".surety" / "config.json").is_file()
+    for name in ("ed25519.pem", "ml-dsa-65.pem"):
+        key = home / "keys" / name
+        assert key.is_file(), name
+        assert (key.stat().st_mode & 0o777) == 0o600
+    config = json.loads((repo / ".surety" / "config.json").read_text(encoding="utf-8"))
+    assert config["posture"] == "hybrid"
+    assert config["signature_suites"] == ["ed25519", "ml-dsa-65"]
+    assert config["pqc_key_id"]
     assert not (repo / ".surety" / "keys").exists()
 
 
@@ -74,7 +78,7 @@ def test_tampered_payload_fails(tmp_path: Path) -> None:
     assert result.returncode == 1
     payload = json.loads(result.stdout)
     assert payload["valid"] is False
-    assert payload["errors"][0]["error"] == "signature does not verify"
+    assert payload["errors"][0]["error"] == "ed25519 signature does not verify"
 
 
 def test_removed_receipt_fails(tmp_path: Path) -> None:
@@ -102,5 +106,51 @@ def test_verify_with_supplied_public_key(tmp_path: Path) -> None:
     repo, home = setup(tmp_path)
     run(repo, home, "record", "--action", "file.edit", "--file", "src/app.py")
     pub = home / "keys" / "ed25519.pub.pem"
-    result = run(repo, home, "verify", "--json", "--pubkey", str(pub))
+    pqc_pub = home / "keys" / "ml-dsa-65.pub.pem"
+    result = run(
+        repo, home, "verify", "--json",
+        "--pubkey", str(pub), "--pqc-pubkey", str(pqc_pub),
+    )
     assert result.returncode == 0
+    assert json.loads(result.stdout)["posture"] == "hybrid"
+
+
+def test_receipt_carries_both_signatures(tmp_path: Path) -> None:
+    repo, home = setup(tmp_path)
+    run(repo, home, "record", "--action", "file.edit", "--file", "src/app.py")
+    line = (repo / ".surety" / "receipts.jsonl").read_text(encoding="utf-8").strip()
+    envelope = json.loads(line)
+    algorithms = {item["algorithm"] for item in envelope["signatures"]}
+    assert algorithms == {"ed25519", "ml-dsa-65"}
+    assert envelope["receipt"]["crypto"]["posture"] == "hybrid"
+    # Both signatures cover the same canonical payload.
+    assert len({item["sig"] for item in envelope["signatures"]}) == 2
+
+
+def test_missing_pqc_signature_fails_closed(tmp_path: Path) -> None:
+    repo, home = setup(tmp_path)
+    run(repo, home, "record", "--action", "file.edit", "--file", "src/app.py")
+    chain = repo / ".surety" / "receipts.jsonl"
+    envelope = json.loads(chain.read_text(encoding="utf-8").strip())
+    envelope["signatures"] = [
+        item for item in envelope["signatures"] if item["algorithm"] == "ed25519"
+    ]
+    chain.write_text(json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    result = run(repo, home, "verify", "--json")
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert any("missing ml-dsa-65 signature" in item["error"] for item in payload["errors"])
+
+
+def test_classical_receipt_is_refused_by_default(tmp_path: Path) -> None:
+    repo, home = setup(tmp_path)
+    run(repo, home, "record", "--action", "file.edit", "--file", "src/app.py")
+    chain = repo / ".surety" / "receipts.jsonl"
+    envelope = json.loads(chain.read_text(encoding="utf-8").strip())
+    envelope["receipt"].pop("crypto", None)
+    chain.write_text(json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    result = run(repo, home, "verify", "--json")
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert payload["posture"] == "classical"
+    assert any("hybrid crypto block" in item["error"] for item in payload["errors"])

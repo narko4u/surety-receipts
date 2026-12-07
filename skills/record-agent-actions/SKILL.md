@@ -1,6 +1,6 @@
 ---
 name: record-agent-actions
-description: Record each agent change as a signed receipt so a later reader can verify what was done
+description: Record each agent change as a hybrid signed receipt so a later reader can verify what was done
 ---
 
 # Record agent actions
@@ -29,10 +29,10 @@ Any change the agent makes to a repository that a reviewer, an auditor or a cust
 
 ## What this proves
 
-It proves the receipt chain is internally consistent and that each receipt was signed by the key that the chain names. It does not prove the change was correct, authorised or complete.
+It proves the hybrid receipt chain is internally consistent and that each receipt was signed by the key that the chain names. It does not prove the change was correct, authorised or complete.
 
 ## Output
 
-- One appended, signed receipt per action
+- One appended, hybrid signed receipt per action
 - The head hash of the chain
 - The verify result, pass or fail with a named error

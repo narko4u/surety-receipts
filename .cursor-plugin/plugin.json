@@ -1,8 +1,8 @@
 {
   "name": "surety-receipts",
   "displayName": "Surety Receipts",
-  "version": "0.1.0",
-  "description": "Record what an agent changed in a repository as a signed receipt chain, then verify it offline without trusting the machine that wrote it.",
+  "version": "0.2.0",
+  "description": "Record what an agent changed in a repository as a hybrid signed receipt chain, then verify it offline without trusting the machine that wrote it.",
   "author": {
     "name": "Empire Labs Pty Ltd",
     "email": "contact@empirelabs.com.au"
